@@ -136,9 +136,14 @@ func offlineDelay(prefs *models.UserNotifySettings, kind string) time.Duration {
 // 背景：掉线检测全在内存，master 重启会清空 ClientsManager 与防抖状态——
 // 重启前已掉线且未重连的节点永远不会再产生掉线通知（漏报窗口=重启周期）。
 // 周期对账任务（ReconcileNodeOffline）与断开事件共用本状态机消除漏报与双重通知：
-//   - 断开事件（CheckNodeOffline）：断开后满防抖时长仍未重连 → 发送并标记 notified；
+//   - 断开事件（CheckNodeOffline）：断开后满防抖时长仍未重连 → 置待恢复锁存器，
+//     并按需发送、标记 notified；
 //   - 周期对账（ReconcileNodeOffline）：以 ClientsManager 实际在线为准，
-//     未连接满防抖时长且未通知 → 发送并标记；重连则清状态。
+//     未连接满防抖时长 → 置待恢复锁存器；未通知则发送并标记；重连则清状态。
+//
+// 待恢复锁存器（nodeRecoveryPending）与 notified 解耦：前者只表示"离线时长熬过
+// 防抖窗口"，是上线提醒的触发前提；后者只表示"掉线邮件已发出"，受掉线提醒开关控制。
+// 锁存器独立于防抖状态（后者重连即清），由 NotifyNodeOnline 消费一次，避免并发竞态。
 type nodeOfflineState struct {
 	since    time.Time // 首次观察到离线的时刻（防抖起点）
 	notified bool      // 本轮掉线是否已发送通知
@@ -147,6 +152,10 @@ type nodeOfflineState struct {
 var (
 	nodeOfflineMu     sync.Mutex
 	nodeOfflineStates = map[string]*nodeOfflineState{} // key: nodeOfflineKey(cliType, clientID)
+	// nodeRecoveryPending 是"本轮掉线已确认为真、重连后需要补发上线提醒"的锁存器。
+	// 独立于 nodeOfflineStates：重连/对账会清除防抖状态，但不能擦掉待消费的恢复标记，
+	// 否则 NotifyNodeOnline 与对账并发时会漏发上线通知。由 NotifyNodeOnline 消费一次。
+	nodeRecoveryPending = map[string]bool{}
 )
 
 func nodeOfflineKey(cliType, clientID string) string {
@@ -164,6 +173,27 @@ func markNodeOffline(cliType, clientID string, now time.Time) *nodeOfflineState 
 		nodeOfflineStates[key] = st
 	}
 	return st
+}
+
+// confirmNodeOffline 标记本轮离线已熬过防抖窗口（确认为真掉线），重连后需要补发上线提醒。
+// 与 notified（是否发出掉线邮件）解耦：掉线提醒关闭时同样要确认，
+// 这样"只开上线提醒"的用户在真掉线恢复后仍能收到上线通知。
+func confirmNodeOffline(cliType, clientID string) {
+	key := nodeOfflineKey(cliType, clientID)
+	nodeOfflineMu.Lock()
+	defer nodeOfflineMu.Unlock()
+	nodeRecoveryPending[key] = true
+}
+
+// consumeNodeRecovery 消费并清除本节点的待恢复标记，返回本轮掉线是否被确认为真。
+// 上线通知以本标记为前提，过滤未达防抖时长的网络闪断。
+func consumeNodeRecovery(cliType, clientID string) bool {
+	key := nodeOfflineKey(cliType, clientID)
+	nodeOfflineMu.Lock()
+	defer nodeOfflineMu.Unlock()
+	pending := nodeRecoveryPending[key]
+	delete(nodeRecoveryPending, key)
+	return pending
 }
 
 func nodeOfflineNotified(cliType, clientID string) bool {
@@ -270,11 +300,17 @@ func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clie
 		clearNodeOfflineState(cliType, clientID)
 		return false
 	}
+	delay := offlineDelay(prefs, cliType)
+	// 熬过防抖窗口即确认为真掉线，与掉线提醒开关无关：
+	// "只开上线提醒"的用户在真掉线恢复后同样需要收到上线通知。
+	if now.Sub(st.since) >= delay {
+		confirmNodeOffline(cliType, clientID)
+	}
 	if !notifyOfflineEnabled(prefs, cliType) {
 		// 通知关闭：保持观察但不发送（开关打开后从观察起点重新计数）
 		return false
 	}
-	if now.Sub(st.since) < offlineDelay(prefs, cliType) || st.notified {
+	if now.Sub(st.since) < delay || st.notified {
 		return false
 	}
 
@@ -391,11 +427,8 @@ func CheckNodeOffline(ctx *app.Context, cliType, clientID string, connTime time.
 		return
 	}
 
-	if !enabled {
-		return
-	}
-
-	// 断开事件写入共享掉线状态（对账任务据此继续计数）
+	// 断开事件写入共享掉线状态（对账任务据此继续计数）。
+	// 即使掉线提醒关闭也要记账：防抖期满后仍需确认，供恢复时判断是否需要补发上线通知。
 	markNodeOffline(cliType, clientID, time.Now())
 
 	// 用户配置的该类型防抖时长
@@ -408,6 +441,13 @@ func CheckNodeOffline(ctx *app.Context, cliType, clientID string, connTime time.
 	} else if cur.After(connTime) {
 		// 断开期间已重连，不算掉线
 		clearNodeOfflineState(cliType, clientID)
+		return
+	}
+
+	// 熬过防抖窗口仍未重连：确认为真掉线（与是否发送掉线邮件无关）
+	confirmNodeOffline(cliType, clientID)
+
+	if !enabled {
 		return
 	}
 
@@ -444,8 +484,9 @@ var (
 const nodeOnlineDebounce = 60 * time.Second
 
 // NotifyNodeOnline 节点（服务端/客户端）注册成功后的上线提醒。
-// 内部判断开关与收件人，调用方用 go 启动；防抖由节点注册语义保证低频，
-// 此处仅做 60s 去重兜底。
+// 只有本轮离线熬过掉线防抖窗口、被确认为真掉线时才发——闪断重连与 master
+// 重启后的首次注册都不打扰用户（重启清空内存锁存器，自然不触发）。
+// 另以 60s 去重作为兜底；内部判断开关与收件人，调用方用 go 启动。
 func NotifyNodeOnline(ctx *app.Context, cliType, clientID string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -453,8 +494,16 @@ func NotifyNodeOnline(ctx *app.Context, cliType, clientID string) {
 		}
 	}()
 
-	// 重连即复位该节点的掉线状态：下一轮掉线重新计数（与断开事件/对账任务联动）
+	// 消费"待恢复"锁存器：只有真掉线过才继续走上线提醒。
+	// 消费放在清状态之前，避免与周期对账并发时被擦掉。
+	recovered := consumeNodeRecovery(cliType, clientID)
+
+	// 无论是否发上线提醒，重连都复位掉线状态：下一轮掉线重新计数。
 	clearNodeOfflineState(cliType, clientID)
+
+	if !recovered {
+		return
+	}
 
 	// 先定位节点与所属用户，用该用户自己的通知开关判断
 	var (
