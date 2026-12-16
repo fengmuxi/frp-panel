@@ -145,8 +145,10 @@ func offlineDelay(prefs *models.UserNotifySettings, kind string) time.Duration {
 // 防抖窗口"，是上线提醒的触发前提；后者只表示"掉线邮件已发出"，受掉线提醒开关控制。
 // 锁存器独立于防抖状态（后者重连即清），由 NotifyNodeOnline 消费一次，避免并发竞态。
 type nodeOfflineState struct {
-	since    time.Time // 首次观察到离线的时刻（防抖起点）
-	notified bool      // 本轮掉线是否已发送通知
+	since      time.Time // 首次观察到离线的时刻（防抖起点）
+	connTime   time.Time // 触发本次离线观察时节点最后一次注册的时间戳
+	hasConn    bool      // 断连时是否有注册时间戳
+	notified   bool      // 本轮掉线是否已发送通知
 }
 
 var (
@@ -162,14 +164,18 @@ func nodeOfflineKey(cliType, clientID string) string {
 	return cliType + "\x00" + clientID
 }
 
-// markNodeOffline 确保节点处于"离线观察中"状态；首次观察以 now 为防抖起点。
-func markNodeOffline(cliType, clientID string, now time.Time) *nodeOfflineState {
+// markNodeOffline 由断连事件登记"离线观察中"状态，记录断连时刻与当时的注册时间戳。
+//
+// 关键：本函数只由 CheckNodeOffline（真实的 gRPC 断连事件）调用。周期对账不得调用，
+// 否则在线节点会被凭空建状态、熬过防抖后误报掉线（v0.4.4 的回归根因）。
+// connTime 用于后续判断是否重连：当前注册时间戳晚于它才算真重连（同一时间轴）。
+func markNodeOffline(cliType, clientID string, now, connTime time.Time, hasConn bool) *nodeOfflineState {
 	key := nodeOfflineKey(cliType, clientID)
 	nodeOfflineMu.Lock()
 	defer nodeOfflineMu.Unlock()
 	st, ok := nodeOfflineStates[key]
 	if !ok {
-		st = &nodeOfflineState{since: now}
+		st = &nodeOfflineState{since: now, connTime: connTime, hasConn: hasConn}
 		nodeOfflineStates[key] = st
 	}
 	return st
@@ -297,11 +303,18 @@ func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clie
 		return false
 	}
 
-	st := markNodeOffline(cliType, clientID, now)
-	// 真重连判据：连接时间晚于本轮离线起点（与 CheckNodeOffline 的 cur.After 同口径）。
-	// 不能用"ConnectTime 存在"判断——节点注册后它就一直在，断连也不清除，
-	// 会把正在观察的掉线误判成在线、进而清掉 notified 造成重复通知。
-	if hasConnect && connectTime.After(st.since) {
+	// 对账绝不自己创建离线状态。只有 CheckNodeOffline（真实断连事件）登记过状态，
+	// 才说明该节点确实断开过。在线节点没有状态 → 直接跳过，杜绝误报。
+	nodeOfflineMu.Lock()
+	st, exists := nodeOfflineStates[nodeOfflineKey(cliType, clientID)]
+	nodeOfflineMu.Unlock()
+	if !exists {
+		return false
+	}
+
+	// 若断连之后节点又重新注册（当前注册时间戳晚于断连时的时间戳），说明已恢复，
+	// 清状态并由在线事件接管；比较的是同一时间轴上的两个注册时刻，可靠。
+	if st.hasConn && hasConnect && connectTime.After(st.connTime) {
 		clearNodeOfflineState(cliType, clientID)
 		return false
 	}
@@ -341,15 +354,18 @@ func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clie
 	return true
 }
 
-// ReconcileNodeOffline 节点掉线的周期对账（每分钟）：以 ConnectTime 时间戳为准
-// 对全部未停止的服务端/客户端做一轮离线判定。
+// ReconcileNodeOffline 节点掉线的周期对账（每分钟）。
 //
-// 背景：掉线检测状态全在内存，master 重启会清空——重启前已掉线且未重连的节点
-// 在旧实现中永远不会产生掉线通知（漏报窗口=重启周期）。本任务消除该漏报，
-// 同时在 CheckNodeOffline goroutine 因任意原因丢失时兜底。
+// 重要：对账不自行判定"当前是否在线"——内存里没有可靠信号：
+//   - ConnectTime/Get() 在注册后一直存在，被动断连不会清除（只有发送失败才 Remove）；
+//   - last_seen_at 只在注册时更新，在线心跳不刷新。
 //
-// 在线判定用 connectTime.After(st.since)（与 CheckNodeOffline 同口径），
-// 而非"ConnectTime 是否存在"——后者注册后一直存在、断连也不清除，会误判在线。
+// 因此本任务只兜底"已经由断连事件登记过离线状态"的节点：CheckNodeOffline 一进入
+// 就登记状态，若其 goroutine 中途丢失，对账接手完成防抖确认与发送。
+// 在线节点从未登记状态 → 对账直接跳过，杜绝把在线节点误判成掉线（v0.4.4 回归根因）。
+//
+// master 重启后的漏报由节点重连注册触发的上线链路覆盖；宁可少报也不误报，
+// 因为反复误报会彻底摧毁通知的可信度。
 func ReconcileNodeOffline(appInstance app.Application) error {
 	defer func() {
 		if r := recover(); r != nil {
@@ -439,9 +455,10 @@ func CheckNodeOffline(ctx *app.Context, cliType, clientID string, connTime time.
 		return
 	}
 
-	// 断开事件写入共享掉线状态（对账任务据此继续计数）。
+	// 断连事件登记离线观察状态（对账据此兜底，绝不自行创建状态）。
+	// 记录本次断连对应的注册时间戳，供后续判断是否真重连。
 	// 即使掉线提醒关闭也要记账：防抖期满后仍需确认，供恢复时判断是否需要补发上线通知。
-	markNodeOffline(cliType, clientID, time.Now())
+	markNodeOffline(cliType, clientID, time.Now(), connTime, true)
 
 	// 用户配置的该类型防抖时长
 	time.Sleep(offlineDelay(prefs, cliType))
