@@ -196,21 +196,23 @@ func consumeNodeRecovery(cliType, clientID string) bool {
 	return pending
 }
 
-func nodeOfflineNotified(cliType, clientID string) bool {
+// tryMarkNodeOfflineNotified 原子地"检查未通知并置位"，返回是否应由本次调用发送。
+//
+// 并发来源：断连事件起 CheckNodeOffline goroutine，同时每分钟对账也会跑
+// reconcileNodeOnce；两者可能同时走到发送点。旧实现用 nodeOfflineNotified 检查、
+// SendAsync 后再 markNodeOfflineNotified 置位，两次取锁之间存在窗口——两边都能
+// 读到 false 并各自发一封，造成同一轮掉线收到多封邮件。合并成一把锁内的
+// check-and-set 后，同一轮掉线有且仅有一个调用方能拿到 true。
+func tryMarkNodeOfflineNotified(cliType, clientID string) bool {
 	key := nodeOfflineKey(cliType, clientID)
 	nodeOfflineMu.Lock()
 	defer nodeOfflineMu.Unlock()
 	st, ok := nodeOfflineStates[key]
-	return ok && st.notified
-}
-
-func markNodeOfflineNotified(cliType, clientID string) {
-	key := nodeOfflineKey(cliType, clientID)
-	nodeOfflineMu.Lock()
-	defer nodeOfflineMu.Unlock()
-	if st, ok := nodeOfflineStates[key]; ok {
-		st.notified = true
+	if !ok || st.notified {
+		return false
 	}
+	st.notified = true
+	return true
 }
 
 // clearNodeOfflineState 节点重连时清除掉线状态（下一轮掉线重新计数）
@@ -267,7 +269,7 @@ func notifyNodeDisplayName(ctx *app.Context, resType, resID, fallback string) st
 // reconcileNodeOnce 对单个节点执行一轮掉线对账：
 // 在线 → 清除离线状态；离线 → 未观察过则记账，满防抖时长且未通知则发送。
 // 返回本轮是否发送了通知。
-func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clientID string, connected bool, now time.Time) bool {
+func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clientID string, connectTime time.Time, hasConnect bool, now time.Time) bool {
 	userID, displayName := 0, ""
 	var prefs *models.UserNotifySettings
 	resType := notifyResTypeFor(cliType)
@@ -296,7 +298,10 @@ func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clie
 	}
 
 	st := markNodeOffline(cliType, clientID, now)
-	if connected {
+	// 真重连判据：连接时间晚于本轮离线起点（与 CheckNodeOffline 的 cur.After 同口径）。
+	// 不能用"ConnectTime 存在"判断——节点注册后它就一直在，断连也不清除，
+	// 会把正在观察的掉线误判成在线、进而清掉 notified 造成重复通知。
+	if hasConnect && connectTime.After(st.since) {
 		clearNodeOfflineState(cliType, clientID)
 		return false
 	}
@@ -310,10 +315,9 @@ func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clie
 		// 通知关闭：保持观察但不发送（开关打开后从观察起点重新计数）
 		return false
 	}
-	if now.Sub(st.since) < delay || st.notified {
+	if now.Sub(st.since) < delay {
 		return false
 	}
-
 	if strings.TrimSpace(displayName) == "" {
 		displayName = clientID
 	}
@@ -323,21 +327,29 @@ func reconcileNodeOnce(ctx *app.Context, cfg *models.SMTPSettings, cliType, clie
 		return false
 	}
 
+	// 原子 check-and-set：与 CheckNodeOffline 并发时只有一个能进入发送。
+	// 放在所有前置检查（开关/邮箱）之后，避免"占位但没发"。
+	if !tryMarkNodeOfflineNotified(cliType, clientID) {
+		return false
+	}
+
 	kind := "服务端"
 	if cliType == defs.CliTypeClient {
 		kind = "客户端"
 	}
 	SendAsync(ctx, cfg, []string{email}, NodeOfflineContent(kind, displayName, clientID, now))
-	markNodeOfflineNotified(cliType, clientID)
 	return true
 }
 
-// ReconcileNodeOffline 节点掉线的周期对账（每分钟）：以 ClientsManager 实际在线为准
+// ReconcileNodeOffline 节点掉线的周期对账（每分钟）：以 ConnectTime 时间戳为准
 // 对全部未停止的服务端/客户端做一轮离线判定。
 //
 // 背景：掉线检测状态全在内存，master 重启会清空——重启前已掉线且未重连的节点
 // 在旧实现中永远不会产生掉线通知（漏报窗口=重启周期）。本任务消除该漏报，
 // 同时在 CheckNodeOffline goroutine 因任意原因丢失时兜底。
+//
+// 在线判定用 connectTime.After(st.since)（与 CheckNodeOffline 同口径），
+// 而非"ConnectTime 是否存在"——后者注册后一直存在、断连也不清除，会误判在线。
 func ReconcileNodeOffline(appInstance app.Application) error {
 	defer func() {
 		if r := recover(); r != nil {
@@ -361,8 +373,8 @@ func ReconcileNodeOffline(appInstance app.Application) error {
 		if srv == nil || srv.ServerEntity == nil {
 			continue
 		}
-		_, connected := appInstance.GetClientsManager().ConnectTime(srv.ServerID)
-		reconcileNodeOnce(ctx, cfg, defs.CliTypeServer, srv.ServerID, connected, now)
+		connectTime, hasConnect := appInstance.GetClientsManager().ConnectTime(srv.ServerID)
+		reconcileNodeOnce(ctx, cfg, defs.CliTypeServer, srv.ServerID, connectTime, hasConnect, now)
 	}
 
 	clients, err := dao.NewQuery(ctx).AdminGetAllClients()
@@ -374,8 +386,8 @@ func ReconcileNodeOffline(appInstance app.Application) error {
 		if cli == nil || cli.ClientEntity == nil || cli.Stopped {
 			continue
 		}
-		_, connected := appInstance.GetClientsManager().ConnectTime(cli.ClientID)
-		reconcileNodeOnce(ctx, cfg, defs.CliTypeClient, cli.ClientID, connected, now)
+		connectTime, hasConnect := appInstance.GetClientsManager().ConnectTime(cli.ClientID)
+		reconcileNodeOnce(ctx, cfg, defs.CliTypeClient, cli.ClientID, connectTime, hasConnect, now)
 	}
 	return nil
 }
@@ -460,33 +472,26 @@ func CheckNodeOffline(ctx *app.Context, cliType, clientID string, connTime time.
 		name = clientID
 	}
 
-	if nodeOfflineNotified(cliType, clientID) {
-		// 周期对账已发送过本轮掉线通知，不重复发送
-		return
-	}
-
 	email := resolveEmail(ctx, userID)
 	if email == "" {
 		return
 	}
 
+	// 原子 check-and-set：与周期对账并发时只有一个能进入发送（见函数注释）
+	if !tryMarkNodeOfflineNotified(cliType, clientID) {
+		return
+	}
 	SendAsync(ctx, cfg, []string{email}, NodeOfflineContent(kind, name, clientID, time.Now()))
-	markNodeOfflineNotified(cliType, clientID)
 }
-
-// nodeOnlineNotified 节点上线提醒防抖：同节点 60s 内只通知一次
-// （网络闪断时 gRPC 可能短时间内反复 Register，避免刷屏）。
-var (
-	nodeOnlineMu       sync.Mutex
-	nodeOnlineLastSeen = map[string]time.Time{}
-)
-
-const nodeOnlineDebounce = 60 * time.Second
 
 // NotifyNodeOnline 节点（服务端/客户端）注册成功后的上线提醒。
 // 只有本轮离线熬过掉线防抖窗口、被确认为真掉线时才发——闪断重连与 master
 // 重启后的首次注册都不打扰用户（重启清空内存锁存器，自然不触发）。
-// 另以 60s 去重作为兜底；内部判断开关与收件人，调用方用 go 启动。
+//
+// 状态消费顺序很关键：所有前置检查（节点存在/开关/邮箱/SMTP）全部通过后才
+// 消费锁存器与清掉线状态，避免"消费了却没发"。曾以 60s 去重兜底，但它会在
+// 消费锁存器之后吞掉本该发出的上线邮件；锁存器的一次性消费本身已保证同一轮
+// 掉线只发一次上线，无需额外去重，故移除。
 func NotifyNodeOnline(ctx *app.Context, cliType, clientID string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -494,18 +499,7 @@ func NotifyNodeOnline(ctx *app.Context, cliType, clientID string) {
 		}
 	}()
 
-	// 消费"待恢复"锁存器：只有真掉线过才继续走上线提醒。
-	// 消费放在清状态之前，避免与周期对账并发时被擦掉。
-	recovered := consumeNodeRecovery(cliType, clientID)
-
-	// 无论是否发上线提醒，重连都复位掉线状态：下一轮掉线重新计数。
-	clearNodeOfflineState(cliType, clientID)
-
-	if !recovered {
-		return
-	}
-
-	// 先定位节点与所属用户，用该用户自己的通知开关判断
+	// 先定位节点与所属用户，用该用户自己的通知开关判断（此阶段不动任何状态）
 	var (
 		enabled bool
 		name    string
@@ -542,16 +536,6 @@ func NotifyNodeOnline(ctx *app.Context, cliType, clientID string) {
 		name = clientID
 	}
 
-	// 防抖：同节点 60s 内只发一次上线提醒
-	key := cliType + "\x00" + clientID
-	nodeOnlineMu.Lock()
-	if last, ok := nodeOnlineLastSeen[key]; ok && time.Since(last) < nodeOnlineDebounce {
-		nodeOnlineMu.Unlock()
-		return
-	}
-	nodeOnlineLastSeen[key] = time.Now()
-	nodeOnlineMu.Unlock()
-
 	cfg := loadSettings(ctx)
 	if cfg == nil || cfg.Host == "" {
 		return
@@ -561,6 +545,16 @@ func NotifyNodeOnline(ctx *app.Context, cliType, clientID string) {
 	if email == "" {
 		return
 	}
+
+	// 全部前置检查通过后，才消费"待恢复"锁存器：只有真掉线过才发上线。
+	// 未确认过真掉线（闪断/首次注册）时直接返回，且不清掉线状态——
+	// 清状态会抹掉进行中的 notified，导致同一轮掉线被重复通知。
+	if !consumeNodeRecovery(cliType, clientID) {
+		return
+	}
+
+	// 确认真恢复：此刻才复位掉线状态，下一轮掉线重新计数
+	clearNodeOfflineState(cliType, clientID)
 
 	SendAsync(ctx, cfg, []string{email}, NodeOnlineContent(kind, name, clientID, time.Now()))
 }

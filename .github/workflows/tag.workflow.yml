@@ -52,14 +52,9 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*
-      - name: Latest Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: latest
-          fail_on_unmatched_files: true
-          files: |
-            dist/*
+      # 镜像推送前置于 Latest Release：后者覆盖已存在的 latest 资产是脆弱操作
+      # （先删后传、非原子），曾因它失败导致后续 ko 步骤整体跳过、镜像漏发。
+      # 镜像与版本 Release 是本工作流的核心产物，不应被别名更新成败阻塞。
       - name: Setup ko
         uses: ko-build/setup-ko@v0.9
         env:
@@ -72,3 +67,16 @@ jobs:
           echo "${password}" | ko login docker.io --username ${username} --password-stdin
           ko build ./cmd/frpp --sbom=none --bare -t ${{ github.ref_name }}
           ko build ./cmd/frpp --sbom=none --bare -t latest
+      # latest 是指向稳定产物的别名 Release，资产名与上次发布完全重合。
+      # overwrite_files 显式置 true（删旧传新）；continue-on-error 保证即使
+      # 覆盖过程遇到 GitHub API 冲突，也不回滚已经成功的版本 Release 与镜像。
+      - name: Latest Release
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: latest
+          name: latest
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*

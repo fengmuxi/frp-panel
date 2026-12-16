@@ -19,18 +19,12 @@ func resetNodeOfflineState(t *testing.T) {
 	nodeOfflineMu.Lock()
 	nodeOfflineStates = map[string]*nodeOfflineState{}
 	nodeRecoveryPending = map[string]bool{}
-	nodeOnlineMu.Lock()
-	nodeOnlineLastSeen = map[string]time.Time{}
-	nodeOnlineMu.Unlock()
 	nodeOfflineMu.Unlock()
 	t.Cleanup(func() {
 		nodeOfflineMu.Lock()
 		nodeOfflineStates = map[string]*nodeOfflineState{}
 		nodeRecoveryPending = map[string]bool{}
 		nodeOfflineMu.Unlock()
-		nodeOnlineMu.Lock()
-		nodeOnlineLastSeen = map[string]time.Time{}
-		nodeOnlineMu.Unlock()
 	})
 }
 
@@ -100,7 +94,7 @@ func TestReconcileConfirmsOfflineWhenNotifyDisabled(t *testing.T) {
 
 	since := time.Now().Add(-2 * time.Hour)
 	markNodeOffline(defs.CliTypeServer, serverID, since)
-	sent := reconcileNodeOnce(ctx, &models.SMTPSettings{Host: "smtp.test"}, defs.CliTypeServer, serverID, false, time.Now())
+	sent := reconcileNodeOnce(ctx, &models.SMTPSettings{Host: "smtp.test"}, defs.CliTypeServer, serverID, time.Time{}, false, time.Now())
 
 	assert.False(t, sent, "掉线提醒关闭时不应发掉线邮件")
 	assert.True(t, consumeNodeRecovery(defs.CliTypeServer, serverID),
@@ -140,8 +134,97 @@ func TestReconcileDoesNotConfirmBeforeDelay(t *testing.T) {
 	}).Error)
 
 	markNodeOffline(defs.CliTypeServer, serverID, time.Now().Add(-5*time.Second))
-	sent := reconcileNodeOnce(ctx, &models.SMTPSettings{Host: "smtp.test"}, defs.CliTypeServer, serverID, false, time.Now())
+	sent := reconcileNodeOnce(ctx, &models.SMTPSettings{Host: "smtp.test"}, defs.CliTypeServer, serverID, time.Time{}, false, time.Now())
 
 	assert.False(t, sent, "未熬过防抖窗口不应发掉线邮件")
 	assert.False(t, consumeNodeRecovery(defs.CliTypeServer, serverID), "闪断不应确认为真掉线")
+}
+
+// 并发的断连确认与周期对账，同一轮掉线只能有一个拿到发送资格。
+// 这正是"频繁掉线邮件"的根源：旧的 check-then-set 分两把锁，并发时多个都能读到 false。
+func TestTryMarkOfflineNotifiedIsAtomic(t *testing.T) {
+	resetNodeOfflineState(t)
+	const cliType, id = defs.CliTypeClient, "cli-atomic"
+	markNodeOffline(cliType, id, time.Now())
+
+	const goroutines = 50
+	start := make(chan struct{})
+	results := make(chan bool, goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			<-start
+			results <- tryMarkNodeOfflineNotified(cliType, id)
+		}()
+	}
+	close(start)
+	winners := 0
+	for i := 0; i < goroutines; i++ {
+		if <-results {
+			winners++
+		}
+	}
+	assert.Equal(t, 1, winners, "同一轮掉线只允许一个调用方发送，避免并发刷屏")
+}
+
+// 已通知过的节点不再获得发送资格（对账与断连确认共享同一去重状态）
+func TestTryMarkOfflineNotifiedOnce(t *testing.T) {
+	resetNodeOfflineState(t)
+	const cliType, id = defs.CliTypeServer, "srv-once"
+	markNodeOffline(cliType, id, time.Now())
+
+	assert.True(t, tryMarkNodeOfflineNotified(cliType, id))
+	assert.False(t, tryMarkNodeOfflineNotified(cliType, id), "第二轮 check-set 必须被拒绝")
+}
+
+// 对账判据：连接时间晚于离线起点 → 判定真重连、清状态，不判掉线。
+// 连接时间早于起点（旧连接残留）→ 仍按掉线处理。
+func TestReconcileConnectTimeSemantics(t *testing.T) {
+	resetNodeOfflineState(t)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	assert.NoError(t, err)
+	assert.NoError(t, db.AutoMigrate(
+		&models.Server{}, &models.UserNotifySettings{},
+		&models.SMTPSettings{}, &models.ResourceNotifyPrefs{},
+		&models.User{},
+	))
+	assert.NoError(t, db.Create(&models.User{UserEntity: &models.UserEntity{
+		UserID: 7, UserName: "tester", Email: "tester@example.com",
+	}}).Error)
+
+	appInstance := app.NewApp()
+	dbm := models.NewDBManager(defs.DBTypeSQLite3)
+	dbm.SetDB(defs.DBTypeSQLite3, defs.DBRoleDefault, db)
+	appInstance.SetDBManager(dbm)
+	ctx := app.NewContext(context.Background(), appInstance)
+
+	const serverID = "srv-conn-time"
+	assert.NoError(t, db.Create(&models.Server{ServerEntity: &models.ServerEntity{
+		ServerID: serverID, TenantID: 1, UserID: 7, ConnectSecret: "secret",
+	}}).Error)
+	assert.NoError(t, db.Create(&models.UserNotifySettings{
+		UserID: 7, EnableServerOffline: true, OfflineDelayServer: 10,
+	}).Error)
+	cfg := &models.SMTPSettings{Host: "smtp.test"}
+
+	t.Run("真重连时间晚于起点则清状态不判掉线", func(t *testing.T) {
+		markNodeOffline(defs.CliTypeServer, serverID, time.Now().Add(-2*time.Hour))
+		reconnectedAt := time.Now().Add(-time.Hour) // 晚于 since
+		sent := reconcileNodeOnce(ctx, cfg, defs.CliTypeServer, serverID, reconnectedAt, true, time.Now())
+		assert.False(t, sent)
+		_, exists := func() (*nodeOfflineState, bool) {
+			nodeOfflineMu.Lock()
+			defer nodeOfflineMu.Unlock()
+			st, ok := nodeOfflineStates[nodeOfflineKey(defs.CliTypeServer, serverID)]
+			return st, ok
+		}()
+		assert.False(t, exists, "真重连应清掉防抖状态")
+	})
+
+	t.Run("旧连接时间早于起点仍判掉线", func(t *testing.T) {
+		markNodeOffline(defs.CliTypeServer, serverID, time.Now().Add(-time.Hour))
+		stale := time.Now().Add(-2 * time.Hour) // 早于 since
+		sent := reconcileNodeOnce(ctx, cfg, defs.CliTypeServer, serverID, stale, true, time.Now())
+		assert.True(t, sent, "ConnectTime 存在但早于起点，不代表在线，应正常判掉线")
+	})
 }
